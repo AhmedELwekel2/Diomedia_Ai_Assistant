@@ -1,0 +1,181 @@
+version: '3.8'
+
+services:
+  # The frontend React application
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: diomedia-frontend
+    restart: always
+    # Expose internally for nginx, but also accessible directly for debugging
+    ports:
+      - "${FRONTEND_PORT:-8099}:80"
+    environment:
+      - NODE_ENV=production
+    depends_on:
+      - backend
+    networks:
+      - diomedia-network
+
+  # The backend FastAPI application
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: diomedia-backend
+    restart: always
+    # Expose internally for nginx, but also accessible directly for debugging
+    ports:
+      - "${BACKEND_PORT:-8011}:8011"
+    env_file:
+      - ./backend/.env
+    environment:
+      - DATABASE_URL=${DATABASE_URL:-postgresql://postgres:postgrespassword@db:5432/diomedia_db}
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - backend_logs:/app/logs
+    networks:
+      - diomedia-network
+
+  # PostgreSQL Database with pgvector extension
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: diomedia-postgres
+    restart: always
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-diomedia_db}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgrespassword}
+    ports:
+      - "${DB_PORT:-5440}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init_db.sql:/docker-entrypoint-initdb.d/init_db.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - diomedia-network
+
+  # Migration service - runs FAISS to pgvector migration ONE TIME
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: diomedia-migrate
+    command: >
+      bash -c "
+        echo '========================================' &&
+        echo 'Starting Migration Process' &&
+        echo '========================================' &&
+        
+        # Wait for database to be fully ready
+        echo 'Waiting for database to be ready...' &&
+        sleep 15 &&
+        
+        # Initialize database tables
+        echo 'Initializing database tables...' &&
+        python -c 'from database import init_db; init_db()' &&
+        
+        # Check if migration already done
+        echo 'Checking migration status...' &&
+        python migration/check_migration.py &&
+        MIGRATION_STATUS=$$? &&
+        
+        if [ $$MIGRATION_STATUS -eq 0 ]; then
+          echo '✓ Migration already completed. Skipping...' &&
+          exit 0
+        fi &&
+        
+        echo 'Migration needed. Starting process...' &&
+        
+        # Run PDF migration
+        echo '========================================' &&
+        echo 'Running PDF FAISS migration...' &&
+        echo '========================================' &&
+        python migration/migrate_pdf_faiss_to_pgvector.py &&
+        echo '✓ PDF migration completed' &&
+        
+        # Run Video migration
+        echo '========================================' &&
+        echo 'Running Video FAISS migration...' &&
+        echo '========================================' &&
+        python migration/migrate_video_faiss_to_pgvector.py &&
+        echo '✓ Video migration completed' &&
+        
+        # Mark migration as complete
+        echo 'Marking migration as complete...' &&
+        python migration/mark_migration_complete.py &&
+        
+        # Verify migration
+        echo '========================================' &&
+        echo 'Verifying migration...' &&
+        echo '========================================' &&
+        python migration/verify_migration.py &&
+        
+        echo '========================================' &&
+        echo 'Migration process completed successfully!' &&
+        echo '========================================'
+      "
+    env_file:
+      - ./backend/.env
+    environment:
+      - DATABASE_URL=${DATABASE_URL:-postgresql://postgres:postgrespassword@db:5432/diomedia_db}
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ./v1_pdf_embeddings and scripts_books:/app/pdf_embeddings
+      - ./v1_vedios_embeddings and script:/app/video_embeddings
+    networks:
+      - diomedia-network
+    # This service will stop after migration is complete
+    restart: "no"
+
+  # pgAdmin for database management
+  pgadmin:
+    image: dpage/pgadmin4
+    container_name: diomedia-pgadmin
+    restart: always
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:-admin@diomedia.com}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:-adminpassword}
+    ports:
+      - "${PGADMIN_PORT:-5566}:80"
+    depends_on:
+      - db
+    networks:
+      - diomedia-network
+
+  # Nginx reverse proxy - runs by default, no profile needed
+  nginx:
+    image: nginx:alpine
+    container_name: diomedia-nginx
+    restart: always
+    ports:
+      - "${NGINX_HTTP_PORT:-80}:80"
+      - "${NGINX_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./nginx_vps.conf:/etc/nginx/nginx.conf:ro
+      - ./ssl:/etc/nginx/ssl:ro
+    depends_on:
+      - frontend
+      - backend
+    networks:
+      - diomedia-network
+
+networks:
+  diomedia-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  backend_logs:

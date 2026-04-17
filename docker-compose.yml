@@ -1,0 +1,87 @@
+version: '3.8'
+
+services:
+  # The frontend React application (existing)
+  frontend:
+    build: .
+    container_name: diomedia-frontend
+    restart: always
+    ports:
+      - "8099:80"
+    environment:
+      - NODE_ENV=production
+
+  # The backend FastAPI application
+  backend:
+    build: ./backend
+    container_name: diomedia-backend
+    restart: always
+    ports:
+      - "8011:8011"
+    env_file:
+      - ./backend/.env
+    environment:
+      - DATABASE_URL=postgresql://postgres:postgrespassword@db:5432/diomedia_db
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # PostgreSQL Database with pgvector extension
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: diomedia-postgres
+    restart: always
+    environment:
+      POSTGRES_DB: diomedia_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgrespassword
+    ports:
+      - "5440:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Migration service - runs FAISS to pgvector migration
+  migrate:
+    build: ./backend
+    container_name: diomedia-migrate
+    command: >
+      bash -c "
+        echo 'Waiting for database...' &&
+        sleep 10 &&
+        echo 'Running PDF FAISS migration...' &&
+        python migration/migrate_pdf_faiss_to_pgvector.py &&
+        echo 'Running Video FAISS migration...' &&
+        python migration/migrate_video_faiss_to_pgvector.py &&
+        echo 'Migration complete!'
+      "
+    env_file:
+      - ./backend/.env
+    environment:
+      - DATABASE_URL=postgresql://postgres:postgrespassword@db:5432/diomedia_db
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ./v1_pdf_embeddings and scripts_books:/app/pdf_embeddings
+      - ./v1_vedios_embeddings and script:/app/video_embeddings
+
+  # pgAdmin for database management
+  pgadmin:
+    image: dpage/pgadmin4
+    container_name: diomedia-pgadmin
+    restart: always
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@diomedia.com
+      PGADMIN_DEFAULT_PASSWORD: adminpassword
+    ports:
+      - "5566:80"
+    depends_on:
+      - db
+
+volumes:
+  postgres_data:
